@@ -14,6 +14,18 @@ The service exposes REST endpoints for querying the `entity.identity` table in t
 
 These endpoints return 503 when `DATABASE_URL_DISCOGS` is not set or the entity schema is not applied.
 
+## Release Pin Write Endpoints
+
+`PUT /api/v1/library-release-override/{legacy_release_id}` and `DELETE` on the same path (`routers/release_pins.py`) write `lml_cache.library_release_override`, the pins `/lookup` binds when `LML_LIBRARY_RELEASE_OVERRIDE` is on. The writer is the DJ site's Discogs release picker, through Backend-Service ([WXYC/Backend-Service#3790](https://github.com/WXYC/Backend-Service/issues/3790)); the contract is in wxyc-shared `api.yaml`.
+
+- **Auth:** `core/auth.py:require_pin_writer_key`, attached in place of `require_lml_key`. A key is required whatever `LML_REQUIRE_AUTH` says, and it must be a per-consumer key whose caller name is in `LML_PIN_WRITER_CALLERS` (default `backend-service-pin-writer`). A missing, malformed or unknown token is 401. Any other consumer's key, and the shared `LML_API_KEY`, are 403.
+- **`PUT` body:** `{discogs_release_id, source, note?}`. `discogs_release_id` must be positive (the table's CHECK) and within int4, and `source` must start with `md-`, so this writer can never write under a seed batch's name. Otherwise 422.
+- **A pin that would not bind is never written.** Before writing, the `PUT` checks that the next `/lookup` built from the record's own artist and title would bind the pin. It answers 409, with the reason in `message` and nothing written, when `LML_LIBRARY_RELEASE_OVERRIDE` is off or the legacy id has no row in `library.db`. The second case covers a Backend-minted legacy id (1,000,000 and up, BS#2073) until the ETL writes its row, so the 200's `binds` is always `true`. An `md-*` pin is exempt from the `LML_OVERRIDE_REQUIRES_FLOOR` floor (LML#1514), and the title gate passes any request built from the row's own title, so neither can refuse a pin here.
+- **The release must resolve** through `DiscogsService.get_release`, else 422. `get_release` returns nothing both for a release Discogs doesn't have and for a fetch that failed, so a 422 here can mean either; a caller that has already fetched the release (Backend does, before it calls) can treat a repeat as transient. A breaker shed is 503.
+- **Write:** an upsert on `library_id` that sets `updated_at = now()`. A manual pin replaces a seed pin, and the replaced pin's `(discogs_release_id, source)` comes back in `replaced` (null when there was none). The read and the write run in one transaction with the old row locked.
+- **`DELETE`** removes any pin, seed or manual, and returns it in `removed`; 404 when the record has no pin. For engineers; the DJ site does not offer it.
+- Transient PG failures, an unavailable pool or `library.db`, and an unconfigured Discogs service are 503, with nothing written.
+
 ## Artist Resolve Endpoint (bulk bare-name)
 
 `POST /api/v1/artists/resolve/bulk` resolves clean bare artist names — typically touring artists WXYC has never cataloged — to Discogs artist identities, minting `entity.identity` rows for unambiguous resolutions (LML#759). Backend-Service's concerts pipeline (BS#1614) is the consumer. Bearer `LML_API_KEY` auth (401 missing header, 403 wrong/malformed token); the per-request name cap comes from api.yaml's `maxItems` (currently 25; over-cap returns 413 — the route reads the cap from the generated model, so only this sentence can drift). A fully-escalating batch ≈ one Discogs API call per name ≈ 30s at the shared 50/min budget, so callers page.

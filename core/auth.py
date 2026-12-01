@@ -264,3 +264,44 @@ async def require_admin_token(
     token = _parse_bearer_token(authorization)
     if token is None or not _token_matches(token, settings.admin_token):
         raise HTTPException(status_code=403, detail="Invalid token")
+
+
+async def require_pin_writer_key(
+    request: Request,
+    settings: Settings = Depends(get_settings),
+    authorization: str | None = Header(None),
+) -> str:
+    """Accept only a pin-writer key; return its caller name.
+
+    Guards ``PUT``/``DELETE /api/v1/library-release-override/{id}`` (the
+    Discogs release picker, WXYC/Backend-Service#3790). A key is required
+    whatever ``LML_REQUIRE_AUTH`` says, and it must be a per-consumer key whose
+    caller name is in ``LML_PIN_WRITER_CALLERS``. The shared ``LML_API_KEY`` is
+    held by tubafrenzy, wxyc-canary and the drain scripts, and Backend-Service's
+    ordinary key by all of its jobs, so neither may write pins.
+
+    - Header missing, not ``Bearer``, or a token no key resolves to -> 401.
+    - A key that resolves to another caller, or the legacy ``LML_API_KEY`` -> 403.
+    - A pin-writer key -> pass; touches ``last_used_at`` and tags the caller.
+    """
+    token = _parse_bearer_token(authorization) if authorization else None
+    if token is None:
+        _log_auth_rejection(request, reason="missing_authorization")
+        raise HTTPException(status_code=401, detail="Missing authorization")
+
+    cache = get_api_key_cache()
+    key_hash = hash_token(token)
+    caller_name = cache.resolve_by_hash(key_hash) if cache is not None else None
+    if caller_name is not None and caller_name in settings.pin_writer_callers:
+        cache.touch_by_hash(key_hash)  # type: ignore[union-attr]
+        _tag_caller(caller_name)
+        return caller_name
+
+    if caller_name is not None or (
+        settings.lml_api_key and _token_matches(token, settings.lml_api_key)
+    ):
+        _log_auth_rejection(request, reason="not_pin_writer")
+        raise HTTPException(status_code=403, detail="This key may not write release pins")
+
+    _log_auth_rejection(request, reason="invalid_token_value")
+    raise HTTPException(status_code=401, detail="Invalid token")
