@@ -137,6 +137,11 @@ class Settings(BaseSettings):
     )
 
     @property
+    def pin_writer_callers(self) -> frozenset[str]:
+        """``lml_pin_writer_callers`` split on commas, blanks dropped."""
+        return frozenset(c.strip() for c in self.lml_pin_writer_callers.split(",") if c.strip())
+
+    @property
     def bucket_mode(self) -> bool:
         """Whether object storage is bucket-backed (both bucket vars set) vs local."""
         return bool(self.lml_bucket_name and self.lml_bucket_endpoint)
@@ -423,6 +428,16 @@ class Settings(BaseSettings):
             "When True, enforce LML_API_KEY on tubafrenzy/Backend-Service-facing endpoints. "
             "Default False so the dep can be deployed before consumers are updated; "
             "flip to True after all callers send the bearer header."
+        ),
+    )
+    lml_pin_writer_callers: str = Field(
+        default="backend-service-pin-writer",
+        description=(
+            "Comma-separated caller names (lml_cache.api_keys.caller_name) whose "
+            "per-consumer key may write release pins through PUT/DELETE "
+            "/api/v1/library-release-override/{id}. Checked whatever LML_REQUIRE_AUTH "
+            "says; the shared LML_API_KEY is never a pin writer. See "
+            "WXYC/Backend-Service#3790."
         ),
     )
     lml_api_key_cache_refresh_seconds: int = Field(

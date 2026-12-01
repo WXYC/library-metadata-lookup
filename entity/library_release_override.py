@@ -33,7 +33,8 @@ flag off.
 Two kinds of writer stamp ``source``. Seed scripts write their batch name
 (``alex-l-2026``, ``alex-l-2026-masters-api``). A music director setting a
 release from the DJ site writes ``md-<user id>`` (the Discogs release picker,
-WXYC/Backend-Service#3790). The readers return each pin tagged with its source
+WXYC/Backend-Service#3790), through ``PUT /api/v1/library-release-override/{id}``
+(``upsert_release_pin``). The readers return each pin tagged with its source
 (:class:`PinnedRelease`) because the two kinds bind differently: an MD pin is
 exempt from the ``lml_override_requires_floor`` 80/80 floor, a seed pin is not
 (LML#1514).
@@ -81,6 +82,34 @@ _SELECT_PINS_SQL = """\
 SELECT library_id, discogs_release_id, source
 FROM lml_cache.library_release_override
 WHERE library_id = ANY($1)\
+"""
+
+
+# The pin writer's upsert (WXYC/Backend-Service#3790), run in one transaction
+# after ``_LOCK_PIN_SQL`` has read and locked the row it replaces, so the
+# response names the pin this write actually replaced.
+_LOCK_PIN_SQL = """\
+SELECT discogs_release_id, source
+FROM lml_cache.library_release_override
+WHERE library_id = $1
+FOR UPDATE\
+"""
+
+_UPSERT_SQL = """\
+INSERT INTO lml_cache.library_release_override
+    (library_id, discogs_release_id, source, note)
+VALUES ($1, $2, $3, $4)
+ON CONFLICT (library_id) DO UPDATE SET
+    discogs_release_id = EXCLUDED.discogs_release_id,
+    source = EXCLUDED.source,
+    note = EXCLUDED.note,
+    updated_at = now()\
+"""
+
+_DELETE_SQL = """\
+DELETE FROM lml_cache.library_release_override
+WHERE library_id = $1
+RETURNING discogs_release_id, source\
 """
 
 
@@ -193,3 +222,32 @@ async def get_library_release_pins_strict(
         return {}
     rows = await pg.fetchall(_SELECT_PINS_SQL, library_ids)
     return _pins_from_rows(rows)
+
+
+async def upsert_release_pin(
+    pg: PgSource, library_id: int, discogs_release_id: int, source: str, note: str | None
+) -> PinnedRelease | None:
+    """Set ``library_id``'s pin; return the pin it replaced, or ``None``.
+
+    The pin writer behind ``PUT /api/v1/library-release-override/{id}``
+    (``routers/release_pins.py``). An existing pin, seed or manual, is
+    overwritten and its ``updated_at`` bumped. PG errors propagate, so the
+    route answers 503 rather than claiming a write that did not happen.
+    """
+    async with pg.acquire() as conn, conn.transaction():
+        old = await conn.fetchrow(_LOCK_PIN_SQL, library_id)
+        await conn.execute(_UPSERT_SQL, library_id, discogs_release_id, source, note)
+    if old is None:
+        return None
+    return PinnedRelease(old["discogs_release_id"], old["source"])
+
+
+async def delete_release_pin(pg: PgSource, library_id: int) -> PinnedRelease | None:
+    """Remove ``library_id``'s pin; return it, or ``None`` when there was none.
+
+    Behind ``DELETE /api/v1/library-release-override/{id}``. PG errors propagate.
+    """
+    row = await pg.fetchone(_DELETE_SQL, library_id)
+    if row is None:
+        return None
+    return PinnedRelease(row["discogs_release_id"], row["source"])

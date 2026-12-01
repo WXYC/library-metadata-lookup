@@ -29,7 +29,7 @@ from artists.router import router as artists_router
 from cache.router import router as cache_router
 from config.settings import Settings, get_settings
 from core.api_key_cache import start_api_key_cache, stop_api_key_cache
-from core.auth import require_lml_key
+from core.auth import require_lml_key, require_pin_writer_key
 from core.dependencies import (
     close_discogs_service,
     close_library_db,
@@ -52,6 +52,7 @@ from lookup.router import router as lookup_router
 from routers.admin import LIBRARY_DB_FILENAME
 from routers.admin import router as admin_router
 from routers.health import router as health_router
+from routers.release_pins import router as release_pins_router
 from storage.object_store import ObjectNotFoundError, ObjectStore
 from streaming.dependencies import close_streaming_clients
 from streaming.router import router as streaming_router
@@ -726,6 +727,15 @@ app.include_router(artists_router, prefix="/api/v1", tags=["artists"], dependenc
 # sentinel guard. Consumed by Backend-Service's rotation-artist-backfill
 # cron migration (WXYC/Backend-Service#1381).
 app.include_router(cache_router, prefix="/api/v1", tags=["cache"], dependencies=_lml_protected)
+# `PUT`/`DELETE /api/v1/library-release-override/{id}` — the Discogs release
+# picker's pin writer (WXYC/Backend-Service#3790). Deliberately NOT under
+# `_lml_protected`: it takes only a pin-writer key, whatever LML_REQUIRE_AUTH says.
+app.include_router(
+    release_pins_router,
+    prefix="/api/v1",
+    tags=["lookup"],
+    dependencies=[Depends(require_pin_writer_key)],
+)
 
 if __name__ == "__main__":
     import uvicorn

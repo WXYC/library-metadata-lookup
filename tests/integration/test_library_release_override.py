@@ -27,9 +27,11 @@ import pytest_asyncio
 
 from entity.library_release_override import (
     PinnedRelease,
+    delete_release_pin,
     get_library_release_pins,
     get_library_release_pins_strict,
     set_up_library_release_override_schema,
+    upsert_release_pin,
 )
 from tests.integration.conftest import skip_if_named_tables_populated
 
@@ -153,3 +155,106 @@ class TestPinsReader:
 
         result = await get_library_release_pins_strict(pg_source, [2**31 - 1, -(2**31)])
         assert result == {2**31 - 1: (5, "edge"), -(2**31): (6, "edge")}
+
+
+@pytest.mark.pg
+class TestPinWriter:
+    """The pin writer's upsert and delete (WXYC/Backend-Service#3790)."""
+
+    @pytest.mark.asyncio
+    async def test_insert_replaces_nothing(self, pg_source, pg_pool):
+        replaced = await upsert_release_pin(pg_source, 39541, 530321, "md-42", "card fix")
+        assert replaced is None
+        async with pg_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT discogs_release_id, source, note FROM lml_cache.library_release_override "
+                "WHERE library_id = 39541"
+            )
+        assert dict(row) == {"discogs_release_id": 530321, "source": "md-42", "note": "card fix"}
+
+    @pytest.mark.asyncio
+    async def test_overwrites_a_seed_pin_and_returns_it(self, pg_source, pg_pool):
+        async with pg_pool.acquire() as conn:
+            await conn.execute(_INSERT_WITH_SOURCE_SQL, 39541, 36792451, "alex-l-2026")
+            before = await conn.fetchval(
+                "SELECT updated_at FROM lml_cache.library_release_override WHERE library_id = 39541"
+            )
+        replaced = await upsert_release_pin(pg_source, 39541, 530321, "md-42", None)
+        assert replaced == PinnedRelease(36792451, "alex-l-2026")
+        assert await get_library_release_pins_strict(pg_source, [39541]) == {
+            39541: PinnedRelease(530321, "md-42")
+        }
+        async with pg_pool.acquire() as conn:
+            after = await conn.fetchval(
+                "SELECT updated_at FROM lml_cache.library_release_override WHERE library_id = 39541"
+            )
+        assert after >= before
+
+    @pytest.mark.asyncio
+    async def test_delete_returns_the_removed_pin_then_none(self, pg_source, pg_pool):
+        async with pg_pool.acquire() as conn:
+            await conn.execute(_INSERT_WITH_SOURCE_SQL, 39541, 530321, "md-42")
+        assert await delete_release_pin(pg_source, 39541) == PinnedRelease(530321, "md-42")
+        assert await delete_release_pin(pg_source, 39541) is None
+
+
+@pytest.mark.pg
+class TestPutRefusesAPinThatWouldNotBind:
+    """The 409 path writes nothing: the table is byte-for-byte unchanged."""
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("why", ["override_setting_off", "not_in_library_db"])
+    async def test_409_leaves_the_table_unchanged(self, pg_source, pg_pool, why):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from httpx import ASGITransport, AsyncClient
+
+        from config.settings import Settings, get_settings
+        from core.auth import require_pin_writer_key
+        from core.dependencies import get_discogs_cache_pg, get_discogs_service, get_library_db
+        from main import app
+
+        async with pg_pool.acquire() as conn:
+            await conn.execute(_INSERT_WITH_SOURCE_SQL, 39541, 36792451, "alex-l-2026")
+            await conn.execute(_INSERT_WITH_SOURCE_SQL, 28, 9590, "md-12")
+            snapshot = "SELECT * FROM lml_cache.library_release_override ORDER BY library_id"
+            before = [dict(r) for r in await conn.fetch(snapshot)]
+
+        settings = Settings(
+            lml_library_release_override=(why != "override_setting_off"),
+            discogs_token=None,
+            database_url_discogs=None,
+            sentry_dsn=None,
+            posthog_api_key=None,
+            enable_telemetry=False,
+            library_db_path="test.db",
+        )
+        library_db = MagicMock()
+        library_db.is_available = AsyncMock(return_value=True)
+        library_db.get_items_by_ids = AsyncMock(return_value={})
+        discogs = MagicMock()
+        discogs.get_release = AsyncMock(return_value=object())
+        app.dependency_overrides.update(
+            {
+                get_settings: lambda: settings,
+                get_library_db: lambda: library_db,
+                get_discogs_service: lambda: discogs,
+                get_discogs_cache_pg: lambda: pg_source,
+                require_pin_writer_key: lambda: "backend-service-pin-writer",
+            }
+        )
+        try:
+            async with AsyncClient(
+                transport=ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                resp = await client.put(
+                    "/api/v1/library-release-override/39541",
+                    json={"discogs_release_id": 530321, "source": "md-42"},
+                )
+        finally:
+            app.dependency_overrides.clear()
+
+        assert resp.status_code == 409
+        async with pg_pool.acquire() as conn:
+            after = [dict(r) for r in await conn.fetch(snapshot)]
+        assert after == before
