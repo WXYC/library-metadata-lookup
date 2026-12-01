@@ -30,6 +30,10 @@ dependencies = [
     # filtering `event["spans"]`). Required by LML#1175 to shed the asyncpg
     # connection-reset span. See WXYC/wxyc-fastapi#40.
     "wxyc-fastapi[posthog]>=1.6.0,<2.0.0",
+    # sentry-sdk 3 rejects the `before_send_transaction` option that wxyc-fastapi 1.x
+    # passes to sentry_sdk.init(), so a fresh resolve crashes at startup. Hold
+    # sentry-sdk below 3 until the Sentry exit (WXYC/Backend-Service#3393).
+    "sentry-sdk[fastapi]>=2.0,<3",
     "aiolimiter>=1.1.0",
     "python-multipart>=0.0.6",
     "wxyc-etl>=0.10.0,<0.11.0",
