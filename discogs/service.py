@@ -478,12 +478,55 @@ def calculate_confidence(
             score += 0.05
 
     # Format match (bonus signal, no penalty for mismatch)
-    req_fmt = normalize(request_format)
-    res_fmt = normalize(result_format)
-    if req_fmt and res_fmt and req_fmt == res_fmt:
+    if _format_matches(request_format, result_format):
         score += 0.05
 
     return min(score, 1.0)
+
+
+_FORMAT_FAMILY_ALIASES: dict[str, str] = {
+    "cdr": "cd",
+    "lp": "vinyl",
+    "12": "vinyl",
+    "10": "vinyl",
+    "7": "vinyl",
+}
+
+
+def _format_family_tokens(fmt: str | None) -> frozenset[str]:
+    """Extract normalized format family tokens from a Discogs or library format string.
+
+    Handles compound PG strings (``"CD, Album"``), Discogs ``"CDr"`` vs
+    normalized PG ``"CD"``, and vinyl size descriptors (``'7"'``, ``'12"'``,
+    ``"LP"``) vs ``"Vinyl"``.
+    """
+    if not fmt:
+        return frozenset()
+    tokens: set[str] = set()
+    buf = ""
+    for ch in to_match_form(fmt):
+        if ch.isalnum():
+            buf += ch
+        elif buf:
+            tokens.add(_FORMAT_FAMILY_ALIASES.get(buf, buf))
+            buf = ""
+    if buf:
+        tokens.add(_FORMAT_FAMILY_ALIASES.get(buf, buf))
+    return frozenset(tokens)
+
+
+def _format_matches(request_format: str | None, result_format: str | list[str] | None) -> bool:
+    """True when ``request_format`` and ``result_format`` share a normalized format family."""
+    req_tokens = _format_family_tokens(request_format)
+    if not req_tokens or not result_format:
+        return False
+    if isinstance(result_format, list):
+        res_tokens: set[str] = set()
+        for entry in result_format:
+            if isinstance(entry, str):
+                res_tokens.update(_format_family_tokens(entry))
+        return bool(req_tokens & res_tokens)
+    return bool(req_tokens & _format_family_tokens(result_format))
 
 
 class DiscogsApiCheckResult(StrEnum):
@@ -1923,8 +1966,9 @@ class DiscogsService:
             )
             if not cached:
                 return None
-            results = []
+            scored_results: list[tuple[DiscogsSearchResult, bool]] = []
             for row in cached:
+                row_fmt = row.get("format")
                 confidence = calculate_confidence(
                     request.artist,
                     request.album,
@@ -1933,12 +1977,16 @@ class DiscogsService:
                     request_label=request.label,
                     result_label=row.get("label_name"),
                     request_format=request.format,
-                    result_format=None,  # cache doesn't include format yet
+                    result_format=row_fmt,
                 )
+                fmt_match = _format_matches(request.format, row_fmt)
                 # LML#1321: one mapper for this row shape, shared with the
                 # album-level degrade that probes ``search_releases`` directly.
-                results.append(DiscogsSearchResult.from_cache_row(row, confidence=confidence))
-            results.sort(key=lambda r: r.confidence, reverse=True)
+                scored_results.append(
+                    (DiscogsSearchResult.from_cache_row(row, confidence=confidence), fmt_match)
+                )
+            scored_results.sort(key=lambda pair: (pair[0].confidence, pair[1]), reverse=True)
+            results = [r for r, _ in scored_results]
             return DiscogsSearchResponse(
                 results=results, total=len(results), cached=True, pg_served=True
             )
@@ -1995,7 +2043,7 @@ class DiscogsService:
                     response.raise_for_status()
                     data = response.json()
 
-                results = []
+                scored_api_results: list[tuple[DiscogsSearchResult, bool]] = []
                 for item in data.get("results", []):
                     cover_url = item.get("thumb")
                     if not cover_url or "spacer.gif" in cover_url:
@@ -2005,9 +2053,9 @@ class DiscogsService:
                     result_artist, album = self._parse_title(title)
 
                     # Extract label and format from Discogs search result
-                    result_labels = item.get("label", [])
+                    result_labels = item.get("label") or []
                     result_label = result_labels[0] if result_labels else None
-                    result_formats = item.get("format", [])
+                    result_formats = item.get("format") or []
                     result_format = result_formats[0] if result_formats else None
 
                     confidence = calculate_confidence(
@@ -2020,22 +2068,29 @@ class DiscogsService:
                         request_format=request.format,
                         result_format=result_format,
                     )
+                    fmt_match = _format_matches(request.format, result_formats)
 
                     release_id = item.get("id")
                     release_url = f"https://www.discogs.com/release/{release_id}"
 
-                    results.append(
-                        DiscogsSearchResult(
-                            album=album,
-                            artist=result_artist,
-                            release_id=release_id,
-                            release_url=release_url,
-                            artwork_url=cover_url,
-                            confidence=confidence,
+                    scored_api_results.append(
+                        (
+                            DiscogsSearchResult(
+                                album=album,
+                                artist=result_artist,
+                                release_id=release_id,
+                                release_url=release_url,
+                                artwork_url=cover_url,
+                                confidence=confidence,
+                            ),
+                            fmt_match,
                         )
                     )
 
-                results.sort(key=lambda r: r.confidence, reverse=True)
+                scored_api_results.sort(
+                    key=lambda pair: (pair[0].confidence, pair[1]), reverse=True
+                )
+                results = [r for r, _ in scored_api_results]
 
                 return DiscogsSearchResponse(
                     results=results,

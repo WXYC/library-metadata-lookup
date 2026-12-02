@@ -94,7 +94,7 @@ async def slow_cache(pg_pool):
         ):
             await conn.execute(f"DROP TABLE IF EXISTS {table} CASCADE")
         await conn.execute(
-            "CREATE TABLE release (id integer PRIMARY KEY, title text NOT NULL, artwork_url text)"
+            "CREATE TABLE release (id integer PRIMARY KEY, title text NOT NULL, artwork_url text, format text)"
         )
         await conn.execute(
             "CREATE TABLE release_artist ("

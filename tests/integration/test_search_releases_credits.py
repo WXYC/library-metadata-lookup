@@ -48,7 +48,8 @@ async def seeded_cache(pg_pool):
             CREATE TABLE release (
                 id          integer PRIMARY KEY,
                 title       text NOT NULL,
-                artwork_url text
+                artwork_url text,
+                format      text
             )
         """)
         await conn.execute("""

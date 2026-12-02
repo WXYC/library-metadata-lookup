@@ -108,8 +108,17 @@ def normalize_titles(titles: Iterable[str]) -> frozenset[str]:
     return frozenset(out)
 
 
+_FORMAT_TOKEN_ALIASES: dict[str, str] = {
+    "cdr": "cd",
+}
+
+
 def _format_tokens(fmt: str | None) -> frozenset[str]:
-    """Lowercased alphanumeric tokens of a Discogs format string."""
+    """Lowercased alphanumeric tokens of a Discogs format string.
+
+    Canonicalizes ``"cdr"`` to ``"cd"`` so ``library.db``/CSV ``cdr`` cards
+    match ``discogs-etl``'s normalized ``"CD"`` ``release.format`` values.
+    """
     if not fmt:
         return frozenset()
     token = ""
@@ -118,10 +127,10 @@ def _format_tokens(fmt: str | None) -> frozenset[str]:
         if ch.isalnum():
             token += ch
         elif token:
-            tokens.add(token)
+            tokens.add(_FORMAT_TOKEN_ALIASES.get(token, token))
             token = ""
     if token:
-        tokens.add(token)
+        tokens.add(_FORMAT_TOKEN_ALIASES.get(token, token))
     return frozenset(tokens)
 
 
@@ -132,25 +141,43 @@ def _choose_cached(
 ) -> int:
     """Deterministically pick one cached release.
 
-    Preference order: the master's ``main_release`` when it is itself cached,
-    then a release whose format matches the CSV's ``format`` column, then the
-    lowest release ID (stable across reruns). Callers guarantee a non-empty
-    ``candidates``.
+    Preference order: when ``csv_format`` is given and at least one candidate
+    matches it on token overlap, narrow to the highest-overlap format matches
+    (so a CD catalog card picks a CD pressing over a Vinyl ``main_release``);
+    within that pool (or all candidates when no format match exists), prefer
+    ``main_release_id`` if cached, then the lowest release ID (stable across
+    reruns). Callers guarantee a non-empty ``candidates``.
     """
     ids = {c.release_id for c in candidates}
-    if main_release_id is not None and main_release_id in ids:
-        return main_release_id
     # Match on token overlap, not whole-string membership: the CSV format is a
     # free-form Discogs descriptor ('vinyl - 7"', 'cd x 2'), so tokenize both
     # sides and prefer the candidate sharing the most tokens (a 7" pressing beats
-    # an LP when the shelf copy is a 7"), breaking ties by lowest id.
+    # an LP when the shelf copy is a 7"), breaking ties by main_release then id.
     wanted = _format_tokens(csv_format)
     if wanted:
         scored = [(len(wanted & _format_tokens(c.format)), c.release_id) for c in candidates]
         best = max(score for score, _ in scored)
         if best > 0:
-            return min(release_id for score, release_id in scored if score == best)
+            best_ids = {release_id for score, release_id in scored if score == best}
+            if main_release_id is not None and main_release_id in best_ids:
+                return main_release_id
+            return min(best_ids)
+    if main_release_id is not None and main_release_id in ids:
+        return main_release_id
     return min(ids)
+
+
+def _all_candidates_format_mismatch(
+    candidates: list[CandidateRelease], csv_format: str | None
+) -> bool:
+    """True when ``csv_format`` is known, every candidate has a known format, and none match."""
+    wanted = _format_tokens(csv_format)
+    if not wanted or not candidates:
+        return False
+    cand_tokens = [_format_tokens(c.format) for c in candidates]
+    if not all(cand_tokens):
+        return False
+    return all(len(wanted & toks) == 0 for toks in cand_tokens)
 
 
 def _flowsheet_winner(
@@ -231,6 +258,14 @@ def resolve_master(
     distinct_tracklists = {c.normalized_titles for c in candidates}
     if len(distinct_tracklists) == 1:
         chosen = _choose_cached(candidates, main_release_id, csv_format)
+        if _all_candidates_format_mismatch(candidates, csv_format):
+            cached_fmts = ", ".join(sorted({c.format for c in candidates if c.format}))
+            return _mk(
+                chosen,
+                TIER_C,
+                CONF_LOW,
+                f"format mismatch (wanted {csv_format!r}, only {cached_fmts!r} cached)",
+            )
         return _mk(
             chosen,
             TIER_A,
@@ -241,6 +276,15 @@ def resolve_master(
     winner = _flowsheet_winner(candidates, played_titles)
     if winner is not None:
         n = len(played_titles & winner.normalized_titles)
+        if _all_candidates_format_mismatch(candidates, csv_format):
+            cached_fmts = ", ".join(sorted({c.format for c in candidates if c.format}))
+            return _mk(
+                winner.release_id,
+                TIER_C,
+                CONF_LOW,
+                f"flowsheet winner ({n} played title(s)) but format mismatch "
+                f"(wanted {csv_format!r}, only {cached_fmts!r} cached)",
+            )
         return _mk(
             winner.release_id,
             TIER_B,

@@ -1560,6 +1560,44 @@ class TestSearchReleases:
         assert len(result) == 1
 
     @pytest.mark.asyncio
+    async def test_preserves_distinct_formats_for_same_title(
+        self, cache_service, mock_asyncpg_pool
+    ):
+        """CD and Vinyl pressings of the same album must both survive dedup and carry format."""
+        mock_asyncpg_pool._mock_conn.fetch = AsyncMock(
+            return_value=[
+                {
+                    "release_id": 1203401,
+                    "title": "Made From Technetium",
+                    "artist_name": "Man Or Astro-Man?",
+                    "artist_credits": ["Man Or Astro-Man?"],
+                    "artwork_url": None,
+                    "format": "Vinyl",
+                    "score": 0.9,
+                },
+                {
+                    "release_id": 520924,
+                    "title": "Made From Technetium",
+                    "artist_name": "Man Or Astro-Man?",
+                    "artist_credits": ["Man Or Astro-Man?"],
+                    "artwork_url": None,
+                    "format": "CD",
+                    "score": 0.9,
+                },
+            ]
+        )
+        result = await cache_service.search_releases(
+            artist="Man Or Astro-Man?", album="Made From Technetium"
+        )
+        assert len(result) == 2
+        assert {(r["release_id"], r["format"]) for r in result} == {
+            (1203401, "Vinyl"),
+            (520924, "CD"),
+        }
+        sql = mock_asyncpg_pool._mock_conn.fetch.call_args[0][0]
+        assert "r.format" in sql
+
+    @pytest.mark.asyncio
     async def test_artist_and_album_query_uses_and_logic(self, cache_service, mock_asyncpg_pool):
         """When both artist and album are provided, the SQL must require BOTH to match (AND)."""
         mock_asyncpg_pool._mock_conn.fetch = AsyncMock(return_value=[])
