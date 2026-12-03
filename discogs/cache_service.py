@@ -2049,7 +2049,7 @@ class DiscogsCacheService:
                 query = f"""
                     SELECT DISTINCT ON (r.id)
                         r.id as release_id, r.title, agg.artist_name, agg.artist_credits,
-                        r.artwork_url,
+                        r.artwork_url, r.format,
                         (similarity(lower(f_unaccent(r.title)), lower(f_unaccent($1)))
                          + similarity(lower(f_unaccent(ra.artist_name)), lower(f_unaccent($2)))) / 2.0 as score
                     FROM release r
@@ -2069,7 +2069,7 @@ class DiscogsCacheService:
                 query = f"""
                     SELECT DISTINCT ON (r.id)
                         r.id as release_id, r.title, agg.artist_name, agg.artist_credits,
-                        r.artwork_url,
+                        r.artwork_url, r.format,
                         similarity(lower(f_unaccent(ra.artist_name)), lower(f_unaccent($1))) as score
                     FROM release r
                     JOIN release_artist ra ON ra.release_id = r.id AND ra.extra = 0
@@ -2087,7 +2087,7 @@ class DiscogsCacheService:
                 query = f"""
                     SELECT DISTINCT ON (r.id)
                         r.id as release_id, r.title, agg.artist_name, agg.artist_credits,
-                        r.artwork_url,
+                        r.artwork_url, r.format,
                         similarity(lower(f_unaccent(r.title)), lower(f_unaccent($1))) as score
                     FROM release r
                     JOIN release_artist ra ON ra.release_id = r.id AND ra.extra = 0
@@ -2108,12 +2108,13 @@ class DiscogsCacheService:
             rows = await self._bounded_fetch(query, *params, op="search_releases")
 
             results = []
-            seen_titles = set()
+            seen_keys: set[tuple[str, str]] = set()
             for row in rows:
-                title_key = row["title"].lower()
-                if title_key in seen_titles:
+                fmt = row.get("format")
+                dedup_key = (row["title"].lower(), (fmt or "").lower())
+                if dedup_key in seen_keys:
                     continue
-                seen_titles.add(title_key)
+                seen_keys.add(dedup_key)
 
                 results.append(
                     {
@@ -2122,6 +2123,7 @@ class DiscogsCacheService:
                         "artist_name": row["artist_name"],
                         "artist_credits": list(row["artist_credits"] or []),
                         "artwork_url": row["artwork_url"],
+                        "format": fmt,
                     }
                 )
 

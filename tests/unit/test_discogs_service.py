@@ -1823,6 +1823,147 @@ class TestSearch:
             result = await service.search(DiscogsSearchRequest(artist="Art"))
         assert result.results[0].artwork_url is None
 
+    @pytest.mark.asyncio
+    async def test_pg_read_prefers_matching_format_when_artist_and_album_exact(
+        self, service_with_cache
+    ):
+        """When PG returns Vinyl and CD pressings with identical artist/album, request.format wins."""
+        service_with_cache.cache_service.search_releases = AsyncMock(
+            return_value=[
+                {
+                    "release_id": 1203401,
+                    "title": "Made From Technetium",
+                    "artist_name": "Man Or Astro-Man?",
+                    "artist_credits": ["Man Or Astro-Man?"],
+                    "artwork_url": None,
+                    "format": "Vinyl",
+                },
+                {
+                    "release_id": 520924,
+                    "title": "Made From Technetium",
+                    "artist_name": "Man Or Astro-Man?",
+                    "artist_credits": ["Man Or Astro-Man?"],
+                    "artwork_url": None,
+                    "format": "CD",
+                },
+            ]
+        )
+        result = await service_with_cache.search(
+            DiscogsSearchRequest(
+                artist="Man Or Astro-Man?",
+                album="Made From Technetium",
+                format="CD",
+            )
+        )
+        assert result is not None
+        assert result.pg_served is True
+        assert result.results[0].release_id == 520924
+
+    @pytest.mark.asyncio
+    async def test_api_fetch_prefers_matching_format_when_artist_and_album_exact(self, service):
+        """When Discogs API returns Vinyl and CD pressings with identical artist/album, request.format wins."""
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.json.return_value = {
+            "results": [
+                {
+                    "title": "Man Or Astro-Man? - Made From Technetium",
+                    "id": 1203401,
+                    "thumb": "",
+                    "format": ["Vinyl", "LP", "Album"],
+                },
+                {
+                    "title": "Man Or Astro-Man? - Made From Technetium",
+                    "id": 520924,
+                    "thumb": "",
+                    "format": ["CD", "Album"],
+                },
+            ]
+        }
+
+        with patch.object(
+            service, "_request_with_retry", new_callable=AsyncMock, return_value=mock_resp
+        ):
+            result = await service.search(
+                DiscogsSearchRequest(
+                    artist="Man Or Astro-Man?",
+                    album="Made From Technetium",
+                    format="CD",
+                )
+            )
+        assert result is not None
+        assert result.results[0].release_id == 520924
+
+    @pytest.mark.asyncio
+    async def test_api_fetch_tolerates_null_format_field(self, service):
+        """An explicit JSON ``"format": null`` in a Discogs result must not raise TypeError."""
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.json.return_value = {
+            "results": [
+                {
+                    "title": "Man Or Astro-Man? - Made From Technetium",
+                    "id": 999,
+                    "thumb": "",
+                    "format": None,
+                },
+                {
+                    "title": "Man Or Astro-Man? - Made From Technetium",
+                    "id": 520924,
+                    "thumb": "",
+                    "format": ["CD", "Album"],
+                },
+            ]
+        }
+
+        with patch.object(
+            service, "_request_with_retry", new_callable=AsyncMock, return_value=mock_resp
+        ):
+            result = await service.search(
+                DiscogsSearchRequest(
+                    artist="Man Or Astro-Man?",
+                    album="Made From Technetium",
+                    format="CD",
+                )
+            )
+        assert result is not None
+        assert result.results[0].release_id == 520924
+
+    @pytest.mark.asyncio
+    async def test_pg_read_matches_cdr_and_compound_format_strings(self, service_with_cache):
+        """``request.format="CDr"`` matches PG ``"CD, Album"`` over ``"Vinyl, LP"``."""
+        service_with_cache.cache_service.search_releases = AsyncMock(
+            return_value=[
+                {
+                    "release_id": 1203401,
+                    "title": "Made From Technetium",
+                    "artist_name": "Man Or Astro-Man?",
+                    "artist_credits": ["Man Or Astro-Man?"],
+                    "artwork_url": None,
+                    "format": "Vinyl, LP",
+                },
+                {
+                    "release_id": 520924,
+                    "title": "Made From Technetium",
+                    "artist_name": "Man Or Astro-Man?",
+                    "artist_credits": ["Man Or Astro-Man?"],
+                    "artwork_url": None,
+                    "format": "CD, Album",
+                },
+            ]
+        )
+        result = await service_with_cache.search(
+            DiscogsSearchRequest(
+                artist="Man Or Astro-Man?",
+                album="Made From Technetium",
+                format="CDr",
+            )
+        )
+        assert result is not None
+        assert result.results[0].release_id == 520924
+
 
 # ---------------------------------------------------------------------------
 # _build_search_params

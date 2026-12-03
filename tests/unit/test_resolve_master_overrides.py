@@ -140,6 +140,93 @@ class TestTierA:
         assert r.tier == TIER_A
         assert r.chosen_release_id == 500
 
+    def test_csv_format_beats_cached_main_release_of_different_format(self):
+        # Catalog holds CD; master's main_release is Vinyl LP; both are cached.
+        # Format match must win over main_release so CD cards don't get vinyl tracklists.
+        r = resolve_master(
+            card_catalog_id=29936,
+            master_id=27461,
+            candidates=[
+                _cand(368796, ["a", "b"], "Vinyl"),
+                _cand(520924, ["a", "b"], "CD"),
+            ],
+            main_release_id=368796,
+            played_titles=frozenset(),
+            csv_format="cd",
+        )
+        assert r.tier == TIER_A
+        assert r.confidence == CONF_HIGH
+        assert r.chosen_release_id == 520924
+
+    def test_csv_format_prefers_main_release_among_matching_formats(self):
+        # When multiple cached pressings match csv_format, main_release still breaks the tie.
+        r = resolve_master(
+            card_catalog_id=29936,
+            master_id=27461,
+            candidates=[
+                _cand(500, ["a", "b"], "CD"),
+                _cand(700, ["a", "b"], "CD"),
+            ],
+            main_release_id=700,
+            played_titles=frozenset(),
+            csv_format="cd",
+        )
+        assert r.tier == TIER_A
+        assert r.chosen_release_id == 700
+
+    def test_single_cached_wrong_format_downgraded_to_low_confidence(self):
+        # Only a Vinyl LP is cached (e.g. Made From Technetium 1203401), but the
+        # catalog copy is CD: must NOT be pinned as high-confidence Tier A.
+        r = resolve_master(
+            card_catalog_id=29936,
+            master_id=27461,
+            candidates=[_cand(1203401, ["message from the lp", "lo batt"], "Vinyl")],
+            main_release_id=368796,
+            played_titles=frozenset(),
+            csv_format="cd",
+        )
+        assert r.tier == TIER_C
+        assert r.confidence == CONF_LOW
+        assert r.chosen_release_id == 1203401
+        assert "format mismatch" in r.reason.lower()
+
+    def test_cdr_csv_format_matches_normalized_cd_release(self):
+        # Catalog has "cdr" while discogs-etl normalizes release.format to "CD":
+        # must match as Tier A high-confidence and beat a Vinyl main_release.
+        r = resolve_master(
+            card_catalog_id=10,
+            master_id=200,
+            candidates=[
+                _cand(300, ["a", "b"], "Vinyl"),
+                _cand(400, ["a", "b"], "CD"),
+            ],
+            main_release_id=300,
+            played_titles=frozenset(),
+            csv_format="cdr",
+        )
+        assert r.tier == TIER_A
+        assert r.confidence == CONF_HIGH
+        assert r.chosen_release_id == 400
+
+    def test_tier_b_all_wrong_format_downgraded_to_low_confidence(self):
+        # Two divergent Vinyl pressings for a CD card: even if flowsheet picks
+        # between them, zero CD pressings are cached so it must downgrade to CONF_LOW.
+        r = resolve_master(
+            card_catalog_id=29936,
+            master_id=27461,
+            candidates=[
+                _cand(500, ["hit one", "hit two", "deep cut"], "Vinyl"),
+                _cand(700, ["hit one", "bonus"], "Vinyl"),
+            ],
+            main_release_id=700,
+            played_titles=normalize_titles(["Hit One", "Hit Two"]),
+            csv_format="cd",
+        )
+        assert r.tier == TIER_C
+        assert r.confidence == CONF_LOW
+        assert r.chosen_release_id == 500
+        assert "format mismatch" in r.reason.lower()
+
 
 class TestTierB:
     def test_flowsheet_strict_superset_winner(self):
