@@ -1919,6 +1919,43 @@ class DiscogsService:
             logger.warning(f"Failed to fetch master release {master_id}: {e}")
             return None
 
+    async def get_master_versions(
+        self,
+        master_id: int,
+        *,
+        format_filter: str | None = None,
+        per_page: int = 50,
+    ) -> list[dict[str, Any]] | None:
+        """Fetch pressing versions for a Discogs master release.
+
+        Uses ``GET /masters/{master_id}/versions`` (optionally filtered by
+        ``format`` — e.g. ``"CD"`` or ``"Vinyl"``). Returns ``None`` on
+        rate-limit, breaker shed, or HTTP/network error so callers can
+        distinguish a transient failure from a genuine empty version list.
+        """
+        params: dict[str, Any] = {"per_page": per_page}
+        if format_filter:
+            params["format"] = format_filter
+        try:
+            async with timed_api():
+                response = await self._request_with_retry(
+                    "GET", f"/masters/{master_id}/versions", params=params
+                )
+            if response is None:
+                return None
+            get_cache_stats_recorder().record_api_call()
+            add_discogs_breadcrumb(
+                "get_master_versions",
+                {"master_id": master_id, "format": format_filter},
+            )
+            response.raise_for_status()
+            data = response.json()
+            versions = data.get("versions")
+            return versions if isinstance(versions, list) else []
+        except Exception as e:
+            logger.warning(f"Failed to fetch master versions for {master_id}: {e}")
+            return None
+
     @async_cached(SEARCH_CACHE)
     async def search(
         self,

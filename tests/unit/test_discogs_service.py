@@ -3946,6 +3946,48 @@ class TestGetMaster:
         assert result is None
 
 
+class TestGetMasterVersions:
+    @pytest.mark.asyncio
+    async def test_fetches_versions_with_format_filter(self, service):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 200
+        mock_resp.raise_for_status = MagicMock()
+        mock_resp.json.return_value = {
+            "versions": [
+                {"id": 520924, "major_formats": ["CD"], "format": "Album", "country": "US"}
+            ]
+        }
+        with patch.object(
+            service, "_request_with_retry", new_callable=AsyncMock, return_value=mock_resp
+        ) as mock_req:
+            versions = await service.get_master_versions(27461, format_filter="CD")
+        assert versions is not None
+        assert len(versions) == 1
+        assert versions[0]["id"] == 520924
+        call_args = mock_req.call_args
+        assert call_args[0] == ("GET", "/masters/27461/versions")
+        assert call_args[1]["params"]["format"] == "CD"
+
+    @pytest.mark.asyncio
+    async def test_returns_none_on_request_failure(self, service):
+        with patch.object(
+            service, "_request_with_retry", new_callable=AsyncMock, return_value=None
+        ):
+            versions = await service.get_master_versions(27461, format_filter="CD")
+        assert versions is None
+
+    @pytest.mark.asyncio
+    async def test_http_error_returns_none(self, service):
+        mock_resp = MagicMock()
+        mock_resp.status_code = 500
+        mock_resp.raise_for_status = MagicMock(side_effect=Exception("Server error"))
+        with patch.object(
+            service, "_request_with_retry", new_callable=AsyncMock, return_value=mock_resp
+        ):
+            versions = await service.get_master_versions(27461, format_filter="CD")
+        assert versions is None
+
+
 # ---------------------------------------------------------------------------
 # search_artists (LML#759)
 # ---------------------------------------------------------------------------
